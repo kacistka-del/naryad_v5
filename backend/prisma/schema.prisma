@@ -1,0 +1,206 @@
+// НАРЯД — Prisma schema
+// Соответствует разделу 19 PRD: Users, Executors, Orders, Messages,
+// Reviews, Categories, Attachments, Statuses (as enum + history), Notifications.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  CLIENT
+  EXECUTOR
+  ADMIN
+}
+
+// Соответствует пайплайну статусов из PRD §6
+enum OrderStatus {
+  NEW                    // Новая
+  REVIEW                 // Проверка администратором
+  SEARCHING              // Поиск исполнителя
+  ASSIGNED               // Исполнитель назначен
+  CONFIRMED              // Исполнитель подтвердил
+  IN_PROGRESS            // Работа выполняется
+  AWAITING_CONFIRMATION  // Ожидает подтверждения клиента
+  COMPLETED               // Завершено
+  CANCELLED               // Отменено (боковая ветка)
+  DISPUTE                 // Спор (боковая ветка)
+}
+
+enum MessageSender {
+  CLIENT
+  EXECUTOR
+  ADMIN
+  SYSTEM
+}
+
+model User {
+  id             String   @id @default(cuid())
+  email          String   @unique
+  passwordHash   String
+  name           String
+  phone          String?
+  role           Role     @default(CLIENT)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  // Клиентский рейтинг (PRD §14): отмены, жалобы, история
+  cancelCount    Int      @default(0)
+  complaintCount Int      @default(0)
+
+  executorProfile Executor?
+  ordersAsClient  Order[]        @relation("ClientOrders")
+  messages        Message[]
+  reviews         Review[]
+  notifications   Notification[]
+  statusChanges   OrderStatusHistory[]
+
+  @@index([role])
+}
+
+model Executor {
+  id          String   @id @default(cuid())
+  userId      String   @unique
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  bio         String?
+
+  // Денормализованные показатели рейтинга (PRD §14), пересчитываются
+  // в RatingService после каждого нового отзыва / смены статуса заказа.
+  ratingAvg   Float    @default(0)
+  ordersCount Int      @default(0)
+  cancelRate  Float    @default(0)
+
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  categories     ExecutorCategory[]
+  ordersAssigned Order[]      @relation("ExecutorOrders")
+  portfolio      Attachment[] @relation("PortfolioAttachments")
+}
+
+model Category {
+  id        String   @id @default(cuid())
+  name      String   @unique
+  icon      String?
+  createdAt DateTime @default(now())
+
+  orders    Order[]
+  executors ExecutorCategory[]
+}
+
+// Многие-ко-многим: специализации исполнителя (PRD §9 "Специализации")
+model ExecutorCategory {
+  executorId String
+  categoryId String
+  executor   Executor @relation(fields: [executorId], references: [id], onDelete: Cascade)
+  category   Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@id([executorId, categoryId])
+}
+
+model Order {
+  id           String      @id @default(cuid())
+  description  String
+  categoryId   String
+  category     Category    @relation(fields: [categoryId], references: [id])
+  budget       Int?
+  desiredDate  String?
+  address      String?
+  contactName  String
+  contactPhone String
+  status       OrderStatus @default(NEW)
+
+  clientId   String
+  client     User      @relation("ClientOrders", fields: [clientId], references: [id])
+
+  executorId String?
+  executor   Executor? @relation("ExecutorOrders", fields: [executorId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  statusHistory OrderStatusHistory[]
+  messages      Message[]
+  review        Review?
+  attachments   Attachment[] @relation("OrderAttachments")
+
+  @@index([status])
+  @@index([clientId])
+  @@index([executorId])
+  @@index([categoryId])
+}
+
+// Аудит смены статусов — то, что во фронтенд-демо было полем order.history
+model OrderStatusHistory {
+  id          String      @id @default(cuid())
+  orderId     String
+  order       Order       @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  status      OrderStatus
+  changedAt   DateTime    @default(now())
+  changedById String?
+  changedBy   User?       @relation(fields: [changedById], references: [id])
+
+  @@index([orderId])
+}
+
+model Message {
+  id         String        @id @default(cuid())
+  orderId    String
+  order      Order         @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  senderId   String?
+  sender     User?         @relation(fields: [senderId], references: [id])
+  senderRole MessageSender
+  text       String
+  createdAt  DateTime      @default(now())
+
+  @@index([orderId, createdAt])
+}
+
+model Review {
+  id        String   @id @default(cuid())
+  orderId   String   @unique
+  order     Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  authorId  String
+  author    User     @relation(fields: [authorId], references: [id])
+  rating    Int
+  comment   String?
+  hidden    Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  photos Attachment[] @relation("ReviewPhotos")
+}
+
+// Универсальная таблица вложений: фото/документы заявки, портфолио
+// исполнителя, фото к отзыву. Реальная загрузка — см. attachments module.
+model Attachment {
+  id         String   @id @default(cuid())
+  url        String
+  filename   String?
+  mimeType   String?
+  uploadedAt DateTime @default(now())
+
+  orderId String?
+  order   Order?  @relation("OrderAttachments", fields: [orderId], references: [id], onDelete: Cascade)
+
+  executorId String?
+  executor   Executor? @relation("PortfolioAttachments", fields: [executorId], references: [id], onDelete: Cascade)
+
+  reviewId String?
+  review   Review? @relation("ReviewPhotos", fields: [reviewId], references: [id], onDelete: Cascade)
+}
+
+model Notification {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type      String
+  text      String
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  @@index([userId, read])
+}
